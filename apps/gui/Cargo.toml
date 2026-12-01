@@ -19,7 +19,7 @@ ron = "=0.12.3"
 eframe = { version = "=0.36.2", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "accesskit", "persistence"] }
 egui = { version = "=0.36.2", features = ["serde"] }
 fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.14.1" }
-fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.14.1" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.17.1" }
 fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.14.1" }
 fastframe-i18n = { git = "https://github.com/crmne/fastframe", tag = "v0.15.2" }
 fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.14.1" }
