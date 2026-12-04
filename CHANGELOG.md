@@ -3,6 +3,13 @@
 User-visible changes are grouped by release. Links point to the corresponding
 GitHub releases and comparisons; hardware capabilities remain device-dependent.
 
+## Unreleased
+
+### Fixed
+
+- After a successful top-up, the saved charge limit is restored immediately and
+  automatic discharge waits for a confirmed disconnect from external power.
+
 ## [0.4.3] - 2026-11-15
 
 ### Fixed

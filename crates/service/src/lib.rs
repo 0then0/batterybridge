@@ -52,6 +52,7 @@ impl Service {
             let _ = next.settle(controller.as_mut());
             return Err(Error::BackendUnavailable("battery missing".into()));
         };
+        self.policy.observe_external_power(battery.on_ac);
         next.tick(controller.as_mut(), battery)
     }
     pub fn tick(&mut self) {
@@ -158,6 +159,7 @@ impl Service {
             .batteries()
             .ok()
             .and_then(|batteries| batteries.first().and_then(|battery| battery.on_ac));
+        self.policy.observe_external_power(on_ac);
         if self.policy.runtime.sleep_prevented && on_ac == Some(true) {
             self.sleep_held = true;
             return Ok(());
@@ -266,25 +268,32 @@ impl Service {
             {
                 Ok(Response::Ok)
             }
-            Command::Status => Ok(Response::Status(Box::new(Snapshot {
-                batteries: self.platform.monitor.batteries()?,
-                device: self.platform.device.clone(),
-                backend: self.platform.backend(),
-                capabilities: self.platform.report.capabilities.clone(),
-                config: Some(self.policy.config.clone()),
-                top_up_active: self.policy.top_up,
-                discharge_target: self.policy.discharge_target,
-                runtime: self.policy.runtime.clone(),
-                last_error: self
-                    .awaiting_wake
-                    .then(|| {
-                        Error::PlatformError("hardware state is not yet verified after wake".into())
-                    })
-                    .or_else(|| self.last_error.clone())
-                    .or_else(|| self.policy.auxiliary_error.clone())
-                    .or_else(|| self.sleep_error.clone())
-                    .or_else(|| self.schedule_error.clone()),
-            }))),
+            Command::Status => {
+                let batteries = self.platform.monitor.batteries()?;
+                self.policy
+                    .observe_external_power(batteries.first().and_then(|battery| battery.on_ac));
+                Ok(Response::Status(Box::new(Snapshot {
+                    batteries,
+                    device: self.platform.device.clone(),
+                    backend: self.platform.backend(),
+                    capabilities: self.platform.report.capabilities.clone(),
+                    config: Some(self.policy.config.clone()),
+                    top_up_active: self.policy.top_up,
+                    discharge_target: self.policy.discharge_target,
+                    runtime: self.policy.runtime.clone(),
+                    last_error: self
+                        .awaiting_wake
+                        .then(|| {
+                            Error::PlatformError(
+                                "hardware state is not yet verified after wake".into(),
+                            )
+                        })
+                        .or_else(|| self.last_error.clone())
+                        .or_else(|| self.policy.auxiliary_error.clone())
+                        .or_else(|| self.sleep_error.clone())
+                        .or_else(|| self.schedule_error.clone()),
+                })))
+            }
             Command::Capabilities => Ok(Response::Capabilities(Box::new(
                 self.platform.report.capabilities.clone(),
             ))),

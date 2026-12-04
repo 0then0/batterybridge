@@ -818,16 +818,16 @@ fn without_ac_or_assertion_sleep_is_prepared_immediately() {
     rig.service.policy.config.care.prevent_sleep = true;
     rig.service.tick();
     assert!(rig.hw.borrow().awake);
-    rig.service.platform.monitor = Box::new(OnBattery);
+    rig.service.platform.monitor = Box::new(OnBattery(54));
     rig.service.prepare_sleep().unwrap();
     assert!(!rig.service.holds_sleep());
     let hw = rig.hw.borrow();
     assert!(!hw.gate_open && !hw.awake, "{:?}", hw.ops);
 }
-struct OnBattery;
+struct OnBattery(u8);
 impl BatteryMonitor for OnBattery {
     fn batteries(&self) -> Result<Vec<BatteryStatus>> {
-        let mut battery = Pct(Rc::new(Cell::new(54))).batteries()?;
+        let mut battery = Pct(Rc::new(Cell::new(self.0))).batteries()?;
         battery[0].on_ac = Some(false);
         battery[0].state = "discharging".into();
         Ok(battery)
@@ -871,6 +871,105 @@ fn an_error_ends_a_temporary_top_up_and_falls_back_to_the_saved_threshold() {
     assert_eq!(rig.hw.borrow().threshold, Some(80));
     assert!(!rig.service.policy.top_up);
 }
+
+fn top_up_with_automatic_discharge() -> Rig {
+    let mut rig = Rig::new(Kind::Both, 74);
+    rig.limit(80);
+    rig.expect_ok(Command::Care {
+        settings: CareSettings {
+            automatic_discharge: true,
+            ..CareSettings::default()
+        },
+        expected: CareSettings::default(),
+    });
+    rig.expect_ok(Command::TopUp);
+    assert_eq!(rig.hw.borrow().threshold, None);
+    rig
+}
+
+#[test]
+fn completed_top_up_hold_survives_read_failure_and_clears_on_restart() {
+    let mut rig = top_up_with_automatic_discharge();
+    rig.percent.set(100);
+    rig.service.tick();
+    assert!(!rig.hw.borrow().discharging);
+    assert!(!rig.status().top_up_active);
+
+    rig.percent.set(UNREADABLE);
+    rig.service.tick();
+    assert!(matches!(
+        rig.status().last_error,
+        Some(Error::BackendUnavailable(_))
+    ));
+    rig.percent.set(100);
+    rig.service.tick();
+    assert!(!rig.hw.borrow().discharging);
+    assert_eq!(rig.status().last_error, None);
+
+    rig.service.shutdown().unwrap();
+    assert_eq!(rig.hw.borrow().threshold, Some(80));
+    assert!(rig.hw.borrow().gate_open);
+    rig.restart().tick();
+    assert!(rig.hw.borrow().discharging);
+}
+
+#[test]
+fn a_confirmed_unplug_ends_the_top_up_hold_even_when_enforcement_fails() {
+    let mut rig = top_up_with_automatic_discharge();
+    rig.percent.set(100);
+    rig.service.tick();
+    assert!(!rig.hw.borrow().discharging);
+
+    rig.service.platform.monitor = Box::new(OnBattery(98));
+    rig.fail(&["threshold"]);
+    rig.service.tick();
+    assert!(matches!(
+        rig.status().last_error,
+        Some(Error::HardwareError(_))
+    ));
+    assert!(!rig.hw.borrow().discharging);
+
+    rig.service.platform.monitor = Box::new(Pct(rig.percent.clone()));
+    rig.fail(&[]);
+    rig.service.tick();
+    assert!(rig.hw.borrow().discharging);
+}
+
+#[test]
+fn a_status_observation_of_unplugging_ends_the_top_up_hold() {
+    let mut rig = top_up_with_automatic_discharge();
+    rig.percent.set(100);
+    rig.service.tick();
+    assert!(!rig.hw.borrow().discharging);
+
+    rig.clear_ops();
+    rig.service.platform.monitor = Box::new(OnBattery(98));
+    assert_eq!(rig.status().batteries[0].on_ac, Some(false));
+    assert!(rig.hw.borrow().ops.is_empty());
+
+    rig.percent.set(98);
+    rig.service.platform.monitor = Box::new(Pct(rig.percent.clone()));
+    rig.service.tick();
+    assert!(rig.hw.borrow().discharging);
+    assert_eq!(rig.status().discharge_target, Some(80));
+}
+
+#[test]
+fn failed_top_up_completion_does_not_defer_automatic_discharge() {
+    let mut rig = top_up_with_automatic_discharge();
+    rig.fail(&["threshold"]);
+    rig.percent.set(100);
+    rig.service.tick();
+    let status = rig.status();
+    assert!(matches!(status.last_error, Some(Error::HardwareError(_))));
+    assert!(!status.top_up_active && !rig.hw.borrow().discharging);
+
+    rig.fail(&[]);
+    rig.service.tick();
+    assert!(rig.hw.borrow().discharging);
+    assert_eq!(rig.status().discharge_target, Some(80));
+}
+
 #[test]
 fn a_missing_battery_does_not_write_a_native_threshold_it_cannot_reach() {
     let mut rig = Rig::new(Kind::Both, 74);
@@ -977,7 +1076,7 @@ fn a_sleep_notice_reconciles_first_so_a_just_connected_adapter_keeps_charging() 
     let mut rig = Rig::new(Kind::Gate, 54);
     rig.limit(80);
     rig.service.policy.config.care.prevent_sleep = true;
-    rig.service.platform.monitor = Box::new(OnBattery);
+    rig.service.platform.monitor = Box::new(OnBattery(54));
     rig.service.tick();
     assert!(!rig.hw.borrow().awake);
     rig.service.platform.monitor = Box::new(Pct(rig.percent.clone()));

@@ -15,6 +15,8 @@ pub struct Policy {
     /// Consecutive ticks that requested charging on AC without observing it.
     unobserved_charge_ticks: u8,
     automatic_discharge_active: bool,
+    /// Delay automatic discharge after a completed top-up until a confirmed unplug.
+    automatic_discharge_deferred: bool,
     calibration_clock: Option<(std::time::Instant, i64)>,
 }
 impl Policy {
@@ -146,14 +148,9 @@ impl Policy {
         Ok(())
     }
     pub fn cancel_temporary(&mut self) {
-        self.top_up = false;
-        self.discharge_target = None;
-        self.automatic_discharge_active = false;
-        self.calibration_clock = None;
-        self.runtime = RuntimeStatus {
-            heat_paused: self.runtime.heat_paused,
-            ..RuntimeStatus::default()
-        };
+        self.end_temporary();
+        self.runtime.paused = false;
+        self.automatic_discharge_deferred = false;
     }
     pub fn top_up(&mut self, caps: &Capabilities) -> Result<()> {
         require(&caps.temporary_full_charge)?;
@@ -268,14 +265,21 @@ impl Policy {
     /// shutdown, because the process cannot tell them apart reliably.
     pub fn shutdown(&mut self, controller: &mut dyn ChargeController) -> Result<()> {
         self.end_temporary();
+        self.automatic_discharge_deferred = false;
         self.settle(controller)
     }
-    /// End temporary modes but keep a pause: pause lasts until `resume`,
-    /// a policy change or a restart, never until an unrelated failure.
+    /// End active operations, preserving a pause and any completed top-up hold
+    /// across reconciliation failures.
     pub fn end_temporary(&mut self) {
-        let paused = self.runtime.paused;
-        self.cancel_temporary();
-        self.runtime.paused = paused;
+        self.top_up = false;
+        self.discharge_target = None;
+        self.automatic_discharge_active = false;
+        self.calibration_clock = None;
+        self.runtime = RuntimeStatus {
+            heat_paused: self.runtime.heat_paused,
+            paused: self.runtime.paused,
+            ..RuntimeStatus::default()
+        };
     }
     /// Bring the hardware to the saved, non-temporary policy without clearing a
     /// native threshold: daemon-held overrides end and the saved threshold is
@@ -309,6 +313,12 @@ impl Policy {
             ),
         }
     }
+    /// Record a confirmed disconnect independently of hardware reconciliation.
+    pub fn observe_external_power(&mut self, on_ac: Option<bool>) {
+        if on_ac == Some(false) {
+            self.automatic_discharge_deferred = false;
+        }
+    }
     pub fn tick(
         &mut self,
         controller: &mut dyn ChargeController,
@@ -321,7 +331,7 @@ impl Policy {
                 elapsed > 86_400 || now.saturating_sub(origin).abs_diff(elapsed as i64) > 120
             })
         {
-            self.cancel_temporary();
+            self.end_temporary();
             let _ = self.settle(controller);
             return Err(Error::PlatformError(
                 "calibration cancelled: clock changed or 24-hour timeout".into(),
@@ -336,6 +346,7 @@ impl Policy {
         now: i64,
     ) -> Result<()> {
         self.auxiliary_error = None;
+        self.observe_external_power(battery.on_ac);
         require(&controller.capabilities().charge_limit)?;
         if self.runtime.paused {
             controller.release(Release::Everything)?;
@@ -347,7 +358,7 @@ impl Policy {
             if self.discharge_target.is_some() || self.runtime.calibration.is_some() {
                 controller.force_discharge(false)?;
             }
-            self.cancel_temporary();
+            self.end_temporary();
             if self.config.care.heat_limit_c.is_some() {
                 self.runtime.heat_paused = true;
                 self.runtime.temperature_unavailable = true;
@@ -362,7 +373,7 @@ impl Policy {
             && (self.discharge_target.is_some() || self.runtime.calibration.is_some())
         {
             controller.force_discharge(false)?;
-            self.cancel_temporary();
+            self.end_temporary();
             return Err(Error::BackendUnavailable(
                 "external power unavailable; temporary discharge/calibration cancelled".into(),
             ));
@@ -372,7 +383,7 @@ impl Policy {
                 || now < cycle.phase_at
                 || now.saturating_sub(cycle.started_at) > 86_400
         }) {
-            self.cancel_temporary();
+            self.end_temporary();
             let _ = self.settle(controller);
             return Err(Error::PlatformError(
                 "calibration cancelled: clock changed or 24-hour timeout".into(),
@@ -448,7 +459,9 @@ impl Policy {
                 );
             }
         }
-        if self.top_up && (percent == 100 || battery.state.eq_ignore_ascii_case("full")) {
+        let top_up_reached_full =
+            self.top_up && (percent == 100 || battery.state.eq_ignore_ascii_case("full"));
+        if top_up_reached_full {
             self.top_up = false;
         }
         let temporary_charge = self.top_up || self.runtime.charge_target.is_some();
@@ -458,6 +471,8 @@ impl Policy {
             self.config.charge_limit
         };
         if !temporary_charge
+            && !top_up_reached_full
+            && !self.automatic_discharge_deferred
             && !self.runtime.automatic_discharge_paused
             && self.config.care.automatic_discharge
             && self.discharge_target.is_none()
@@ -499,7 +514,11 @@ impl Policy {
             self.inhibited = false;
         }
         controller.charging(!self.inhibited)?;
-        self.finish(controller, battery, !self.inhibited, false)
+        self.finish(controller, battery, !self.inhibited, false)?;
+        if top_up_reached_full {
+            self.automatic_discharge_deferred = battery.on_ac != Some(false);
+        }
+        Ok(())
     }
     fn finish(
         &mut self,
@@ -777,6 +796,79 @@ mod tests {
         assert_eq!(f.stop, Some(80));
         assert!(!p.top_up);
         assert_eq!(p.config.charge_limit, Some(80));
+    }
+    #[test]
+    fn completed_top_up_defers_automatic_discharge_until_unplugging() {
+        for (percent, state, on_ac) in [
+            (100, "charging", Some(true)),
+            (98, "FuLl", Some(true)),
+            (100, "charging", None),
+        ] {
+            let mut f = Fake::default();
+            let caps = f.capabilities();
+            let mut p = Policy::new(Config {
+                charge_limit: Some(80),
+                care: CareSettings {
+                    automatic_discharge: true,
+                    ..CareSettings::default()
+                },
+                ..Config::default()
+            })
+            .unwrap();
+            p.top_up(&caps).unwrap();
+            p.tick(&mut f, &battery(90)).unwrap();
+            assert!(p.top_up && f.enabled && !f.discharge);
+            assert_eq!(f.stop, None);
+
+            let mut full = battery(percent);
+            full.state = state.into();
+            full.on_ac = on_ac;
+            p.tick(&mut f, &full).unwrap();
+            assert!(
+                !f.discharge,
+                "completion at {percent}% ({state}), AC {on_ac:?}"
+            );
+            assert!(!p.top_up && !f.enabled);
+            assert_eq!(f.stop, Some(80));
+
+            let mut above_limit = battery(95);
+            above_limit.state = "not charging".into();
+            for on_ac in [Some(true), Some(true), None, Some(true), Some(false)] {
+                above_limit.on_ac = on_ac;
+                p.tick(&mut f, &above_limit).unwrap();
+                assert!(!f.discharge, "AC {on_ac:?}");
+                assert_eq!(f.stop, Some(80));
+            }
+            above_limit.on_ac = Some(true);
+            p.tick(&mut f, &above_limit).unwrap();
+            assert!(f.discharge);
+            assert_eq!(p.discharge_target, Some(80));
+        }
+    }
+    #[test]
+    fn cancelling_top_up_keeps_the_normal_cancel_and_resume_behavior() {
+        let mut f = Fake::default();
+        let caps = f.capabilities();
+        let mut p = Policy::new(Config {
+            charge_limit: Some(80),
+            care: CareSettings {
+                automatic_discharge: true,
+                ..CareSettings::default()
+            },
+            ..Config::default()
+        })
+        .unwrap();
+        p.top_up(&caps).unwrap();
+        p.tick(&mut f, &battery(90)).unwrap();
+        p.operation(&Command::Cancel, &caps, 0).unwrap();
+        p.tick(&mut f, &battery(100)).unwrap();
+        assert!(!p.top_up && !f.discharge);
+        assert_eq!(f.stop, Some(80));
+
+        p.operation(&Command::Resume, &caps, 0).unwrap();
+        p.tick(&mut f, &battery(100)).unwrap();
+        assert!(f.discharge);
+        assert_eq!(p.discharge_target, Some(80));
     }
     #[test]
     fn discharge_stops_at_target_and_sensor_loss() {
