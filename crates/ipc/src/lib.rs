@@ -215,13 +215,27 @@ fn read_exact(stream: &mut Stream, buffer: &mut [u8], until: Instant) -> Result<
     }
     Ok(())
 }
-fn write_all(stream: &mut Stream, buffer: &[u8], until: Instant) -> Result<()> {
+fn write_all(
+    stream: &mut impl Write,
+    buffer: &[u8],
+    until: Instant,
+    windows_pipe: bool,
+) -> Result<()> {
     let mut offset = 0;
     while offset < buffer.len() {
         if Instant::now() >= until {
             return Err(Error::ProtocolError("IPC write timeout".into()));
         }
-        let count = transfer(until, cfg!(windows), || stream.write(&buffer[offset..]))?;
+        // PIPE_NOWAIT can repeatedly return zero when the requested write
+        // exceeds the pipe quota. Fit interprocess's default 512-byte buffer
+        // and keep one deadline for the entire frame.
+        let remaining = &buffer[offset..];
+        let chunk = if windows_pipe {
+            &remaining[..remaining.len().min(512)]
+        } else {
+            remaining
+        };
+        let count = transfer(until, windows_pipe, || stream.write(chunk))?;
         if count == 0 {
             return Err(Error::ProtocolError("closed IPC stream".into()));
         }
@@ -248,8 +262,13 @@ pub fn send<T: serde::Serialize>(stream: &mut Stream, value: &T) -> Result<()> {
         return Err(Error::ProtocolError("frame too large".into()));
     }
     let until = Instant::now() + TIMEOUT;
-    write_all(stream, &(bytes.len() as u32).to_be_bytes(), until)?;
-    write_all(stream, &bytes, until)
+    write_all(
+        stream,
+        &(bytes.len() as u32).to_be_bytes(),
+        until,
+        cfg!(windows),
+    )?;
+    write_all(stream, &bytes, until, cfg!(windows))
 }
 pub fn call(command: Command) -> Result<Response> {
     call_at(&endpoint(), command)
@@ -291,6 +310,29 @@ mod tests {
             transfer(Instant::now() + Duration::from_millis(20), true, || Ok(0)),
             Err(Error::ProtocolError(_))
         ));
+    }
+
+    #[test]
+    fn windows_pipe_writes_large_frames_despite_zero_and_partial_transfers() {
+        #[derive(Default)]
+        struct Pipe(Vec<u8>);
+        impl Write for Pipe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > 512 {
+                    return Ok(0);
+                }
+                let count = bytes.len().min(317);
+                self.0.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let payload: Vec<u8> = (0..MAX_FRAME).map(|i| i as u8).collect();
+        let mut pipe = Pipe::default();
+        write_all(&mut pipe, &payload, Instant::now() + TIMEOUT, true).unwrap();
+        assert_eq!(pipe.0, payload);
     }
 
     #[test]
