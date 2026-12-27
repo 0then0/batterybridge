@@ -2,8 +2,9 @@
 
 [Documentation index](README.md)
 
-Versions 0.3.x use egui/eframe and preserves the installation paths and saved
-charging policy. The installers include the GUI, CLI and background service.
+Version 0.5.0 preserves installation paths and saved charging settings.
+On macOS, upgrade both the CLI and service to use `batterybridge sleep-history --json`.
+Restarting the service clears this in-memory history. The installers include the GUI, CLI and background service.
 Upgrade all three together: the IPC protocol is incompatible with 0.2.0.
 Back up configuration before upgrading; the migrated version 2 format cannot be
 read by older binaries. See [configuration recovery](configuration.md#persistence-and-recovery)
