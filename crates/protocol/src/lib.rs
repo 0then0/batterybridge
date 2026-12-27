@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 mod care;
+mod sleep;
 pub use care::*;
+pub use sleep::*;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -256,6 +258,7 @@ pub enum Command {
     Status,
     Capabilities,
     Probe,
+    SleepHistory,
     Config,
     Limit {
         stop: Option<u8>,
@@ -343,6 +346,7 @@ pub enum Response {
     Status(Box<Snapshot>),
     Capabilities(Box<Capabilities>),
     Probe(Box<ProbeReport>),
+    SleepHistory(Vec<SleepCycle>),
     Config(Config),
     Ok,
     Error(Error),

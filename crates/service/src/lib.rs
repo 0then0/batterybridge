@@ -5,6 +5,10 @@ use batterybridge_core::{policy::Policy, *};
 use batterybridge_platform::Platform;
 use std::path::PathBuf;
 
+mod sleep_history;
+use sleep_history::SleepHistory;
+pub use sleep_history::{SleepNotice, SleepObserver};
+
 pub struct Service {
     platform: Platform,
     controller: Option<Box<dyn ChargeController>>,
@@ -20,6 +24,7 @@ pub struct Service {
     /// macOS announced sleep while our `PreventSystemSleep` assertion was held on AC.
     /// The system stays in dark wake, so enforcement continues until the assertion ends.
     sleep_held: bool,
+    history: SleepHistory,
 }
 impl Service {
     pub fn new(platform: Platform, path: PathBuf) -> Result<Self> {
@@ -39,6 +44,7 @@ impl Service {
             stopping: false,
             awaiting_wake: false,
             sleep_held: false,
+            history: SleepHistory::default(),
         })
     }
     fn apply_policy(&mut self, next: &mut Policy) -> Result<()> {
@@ -46,14 +52,29 @@ impl Service {
             .controller
             .as_mut()
             .ok_or_else(|| Error::Unsupported("no active charge controller; run probe".into()))?;
-        let batteries = self.platform.monitor.batteries()?;
-        let Some(battery) = batteries.first() else {
-            // Nothing can be written to a missing pack; end daemon-held state only.
-            let _ = next.settle(controller.as_mut());
-            return Err(Error::BackendUnavailable("battery missing".into()));
-        };
-        self.policy.observe_external_power(battery.on_ac);
-        next.tick(controller.as_mut(), battery)
+        // A due schedule can make the first attempt inside the wake tick.
+        // Capture it before any rollback, cleanup or periodic retry.
+        let first = self.history.awaiting_attempt();
+        if first {
+            controller.take_charge_change();
+        }
+        let read = self
+            .history
+            .read(&self.platform, &self.policy, self.sleep_held);
+        let result = read.and_then(|batteries| {
+            let Some(battery) = batteries.first() else {
+                // Nothing can be written to a missing pack; end daemon-held state only.
+                let _ = next.settle(controller.as_mut());
+                return Err(Error::BackendUnavailable("battery missing".into()));
+            };
+            self.policy.observe_external_power(battery.on_ac);
+            next.tick(controller.as_mut(), battery)
+        });
+        if first {
+            self.history
+                .attempted(&result, controller.take_charge_change());
+        }
+        result
     }
     pub fn tick(&mut self) {
         if self.controller.is_none() || self.stopping {
@@ -102,7 +123,7 @@ impl Service {
         // preparation that was deferred while the assertion kept the Mac awake.
         if self.sleep_held && !self.policy.runtime.sleep_prevented {
             self.sleep_held = false;
-            if let Err(error) = self.prepare_sleep() {
+            if let Err(error) = self.finish_sleep_request() {
                 tracing::error!(error=%error, "failed to prepare charging for sleep");
             }
         }
@@ -110,6 +131,21 @@ impl Service {
     /// Whether the main loop must keep reconciling although macOS announced sleep.
     pub fn holds_sleep(&self) -> bool {
         self.sleep_held
+    }
+    /// The IOKit flag clears before the queued wake reaches the policy thread.
+    /// Keep a coincident timer or queued client from preceding the wake tick.
+    pub fn wake_pending(&self) -> bool {
+        self.awaiting_wake || self.sleep_held
+    }
+    pub fn periodic_tick(&mut self, sleeping: bool) {
+        let allowed = if sleeping {
+            self.holds_sleep()
+        } else {
+            !self.wake_pending()
+        };
+        if allowed {
+            self.tick();
+        }
     }
     fn run_schedules(&mut self, now: i64) -> Result<()> {
         // Claim every due task durably before touching hardware. Missed runs coalesce.
@@ -137,39 +173,62 @@ impl Service {
         self.schedule_error = error.clone();
         error.map_or(Ok(()), Err)
     }
+    pub fn sleep_observer(&self) -> SleepObserver {
+        self.history.observer.clone()
+    }
     /// macOS announced sleep: reconcile first, since the last tick may predate
     /// a just-connected adapter, then prepare (or defer) sleep on fresh state.
     pub fn sleep_requested(&mut self) -> Result<()> {
+        self.on_sleep_notice(self.history.observer.notice())
+    }
+    pub fn on_sleep_notice(&mut self, notice: SleepNotice) -> Result<()> {
+        if self.stopping {
+            return Ok(());
+        }
+        self.history.request(notice);
         if !self.sleep_held {
             self.tick();
         }
-        self.prepare_sleep()
+        self.finish_sleep_request()
     }
     pub fn prepare_sleep(&mut self) -> Result<()> {
         if self.stopping {
             return Ok(());
         }
+        self.history.request(self.history.observer.notice());
+        self.finish_sleep_request()
+    }
+    fn finish_sleep_request(&mut self) -> Result<()> {
         // On AC our `PreventSystemSleep` assertion turns a lid close into dark
         // wake, yet macOS still announces sleep to power clients. Releasing the
         // assertion and closing the gate here would end the very charge it holds
         // the system awake for, so enforcement continues until the limit.
         let on_ac = self
-            .platform
-            .monitor
-            .batteries()
+            .history
+            .read(&self.platform, &self.policy, self.sleep_held)
             .ok()
             .and_then(|batteries| batteries.first().and_then(|battery| battery.on_ac));
         self.policy.observe_external_power(on_ac);
         if self.policy.runtime.sleep_prevented && on_ac == Some(true) {
             self.sleep_held = true;
+            self.awaiting_wake = false;
+            self.history.prepared(SleepPreparation::Held);
             return Ok(());
         }
+        // A repeated notice can end the hold before the next timer tick
+        // (for example after unplugging). Only one phase can be active.
+        self.sleep_held = false;
         // Until `wake` reconciles, firmware may have changed anything we set.
         self.awaiting_wake = true;
         let result = match &mut self.controller {
             Some(controller) => self.policy.prepare_sleep(controller.as_mut()),
             None => Ok(()),
         };
+        self.history.prepared(match (&result, &self.controller) {
+            (Err(_), _) => SleepPreparation::Error,
+            (_, None) => SleepPreparation::NoController,
+            _ => SleepPreparation::Prepared,
+        });
         // A later successful awake tick does not prove that sleep preparation worked.
         self.sleep_error = result
             .as_ref()
@@ -179,6 +238,15 @@ impl Service {
     }
     /// Re-read and rewrite the hardware before the saved policy is reported as restored.
     pub fn wake(&mut self) {
+        self.wake_at(chrono::Utc::now().timestamp_millis());
+    }
+    pub fn wake_at(&mut self, at_ms: i64) {
+        if self.stopping {
+            return;
+        }
+        if self.wake_pending() {
+            self.history.wake(at_ms, self.controller.is_some());
+        }
         self.sleep_held = false;
         self.tick();
         self.awaiting_wake = false;
@@ -269,7 +337,9 @@ impl Service {
                 Ok(Response::Ok)
             }
             Command::Status => {
-                let batteries = self.platform.monitor.batteries()?;
+                let batteries = self
+                    .history
+                    .read(&self.platform, &self.policy, self.sleep_held)?;
                 self.policy
                     .observe_external_power(batteries.first().and_then(|battery| battery.on_ac));
                 Ok(Response::Status(Box::new(Snapshot {
@@ -298,6 +368,13 @@ impl Service {
                 self.platform.report.capabilities.clone(),
             ))),
             Command::Probe => Ok(Response::Probe(Box::new(Platform::discover()?.report))),
+            Command::SleepHistory => {
+                if cfg!(any(target_os = "macos", test)) {
+                    Ok(Response::SleepHistory(self.history.snapshot()))
+                } else {
+                    Err(Error::Unsupported("sleep history requires macOS".into()))
+                }
+            }
             Command::Config => Ok(Response::Config(self.policy.config.clone())),
             Command::Reset => self.reset(),
             command => {
@@ -409,6 +486,7 @@ mod tests {
             stopping: false,
             awaiting_wake: false,
             sleep_held: false,
+            history: SleepHistory::default(),
         }
     }
     fn dir() -> PathBuf {

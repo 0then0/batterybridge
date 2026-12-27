@@ -3,6 +3,14 @@
 User-visible changes are grouped by release. Links point to the corresponding
 GitHub releases and comparisons; hardware capabilities remain device-dependent.
 
+## Unreleased
+
+### Added
+
+- macOS: `batterybridge sleep-history --json` shows the last 20 sleep requests,
+  charging observations before and after wake, and the first attempt to restore
+  charge control. Restarting the service clears the history.
+
 ## [0.4.4] - 2026-12-05
 
 ### Fixed

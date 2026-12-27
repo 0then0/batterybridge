@@ -14,6 +14,30 @@ batterybridge probe
 
 `capabilities` lists each charging feature with its availability and an explanation. `probe` collects a compatibility report using read-only local discovery. Both the CLI and tray app can read device information without the service. In that mode, charging policy is shown as unavailable because the service's state is unknown.
 
+## Check an overnight charge on macOS
+
+```sh
+batterybridge sleep-history --json
+```
+
+The CLI prints a JSON array, oldest first. The running macOS service keeps the
+last 20 requests in memory, including an unfinished request. A restart clears
+them. An empty array means no requests have been recorded. An unavailable or
+incompatible service produces an error.
+
+If you see 91% in the morning with a saved limit of 80%, compare
+`last_before_wake` and `after_wake` in the last entry. Each sample includes the
+OS percentage, external power (`on_ac`), charging state, saved limit, temporary
+operation and heat pause at the time of the read. Check `temporary.mode` for
+`top_up` (100%) or `charge_to` with its own `target`. The wake sample precedes
+any policy change triggered by that reading, including completion of a top-up.
+
+Times ending in `_at_ms` and sample `at_ms` are Unix milliseconds.
+`observation_gap_ms` is the elapsed time between the two sample timestamps.
+A change from 79% to 91% cannot establish when the battery crossed 80%, what
+caused the increase or how long the Mac slept. See [sleep history](lifecycle.md#sleep-history-on-macos)
+for held requests, missing values and the first reconciliation result.
+
 ## Set a charge limit
 
 Install the [background service](service.md), then run these commands as your ordinary user:

@@ -27,6 +27,12 @@ enum CliCommand {
     Capabilities,
     /// Generate a read-only device compatibility report.
     Probe,
+    /// Show up to 20 sleep requests and wake observations as JSON (macOS service only).
+    ///
+    /// The service forgets history on restart. A gap between observations cannot
+    /// establish when or why a charge level changed, or prove that the Mac slept.
+    #[cfg(target_os = "macos")]
+    SleepHistory,
     /// Display the service's saved TOML configuration.
     Config,
     /// Set a charge limit or restore normal charging. Requires the service.
@@ -85,6 +91,11 @@ fn run() -> Result<()> {
         CliCommand::Status => Command::Status,
         CliCommand::Capabilities => Command::Capabilities,
         CliCommand::Probe => Command::Probe,
+        #[cfg(target_os = "macos")]
+        CliCommand::SleepHistory => {
+            println!("{}", sleep_history(ipc::call)?);
+            return Ok(());
+        }
         CliCommand::Config => Command::Config,
         CliCommand::Limit { value, start } => Command::Limit {
             stop: if value == "off" {
@@ -143,6 +154,22 @@ fn run() -> Result<()> {
         args.json,
     )
 }
+#[cfg(any(target_os = "macos", test))]
+fn sleep_history(send: impl FnOnce(Command) -> Result<Response>) -> Result<String> {
+    let response =
+        batterybridge_platform::client::query(Command::SleepHistory, send).map_err(|error| {
+            match error {
+                Error::ProtocolError(detail) => Error::ProtocolError(format!(
+                    "sleep history requires a compatible BatteryBridge service ({detail})"
+                )),
+                other => other,
+            }
+        })?;
+    let Response::SleepHistory(cycles) = response else {
+        return Err(Error::ProtocolError("expected sleep history".into()));
+    };
+    serde_json::to_string_pretty(&cycles).map_err(|e| Error::ProtocolError(e.to_string()))
+}
 fn output(response: Response, json: bool) -> Result<()> {
     if json {
         let value = match response {
@@ -161,6 +188,9 @@ fn output(response: Response, json: bool) -> Result<()> {
         return Ok(());
     }
     match response {
+        Response::SleepHistory(_) => {
+            return Err(Error::ProtocolError("unexpected sleep history".into()));
+        }
         Response::Ok => println!("Applied."),
         Response::Error(e) => return Err(e),
         Response::Status(s) => {
@@ -282,5 +312,39 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sleep_history_accepts_json() {
+        let args = Args::try_parse_from(["batterybridge", "sleep-history", "--json"]).unwrap();
+        assert!(args.json && matches!(args.command, CliCommand::SleepHistory));
+    }
+
+    #[test]
+    fn history_is_a_json_array_and_requires_the_service() {
+        let json = sleep_history(|command| {
+            assert!(matches!(command, Command::SleepHistory));
+            Ok(Response::SleepHistory(vec![]))
+        })
+        .unwrap();
+        assert_eq!(json, "[]");
+        for error in [
+            Error::ServiceUnavailable("offline".into()),
+            Error::PermissionDenied("denied".into()),
+        ] {
+            assert_eq!(sleep_history(|_| Err(error.clone())), Err(error));
+        }
+        assert!(
+            sleep_history(|_| Err(Error::ProtocolError("invalid JSON frame".into())))
+                .unwrap_err()
+                .to_string()
+                .contains("compatible BatteryBridge service")
+        );
     }
 }

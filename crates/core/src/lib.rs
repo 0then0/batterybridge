@@ -34,6 +34,12 @@ pub trait ChargeController {
     /// For a native-threshold backend this writes a value the hardware keeps
     /// without the service; whether it survives power-off is device-dependent.
     fn apply(&mut self, start: Option<u8>, stop: Option<u8>) -> Result<()>;
+    /// Consume charge-control readback evidence since the last call. Some(true)
+    /// means at least one verified change, Some(false) only matching reads.
+    /// No evidence is available on controllers without readback reporting.
+    fn take_charge_change(&mut self) -> Option<bool> {
+        None
+    }
     /// Enable or release forced discharge, when supported by the adapter.
     fn force_discharge(&mut self, enabled: bool) -> Result<()> {
         let _ = enabled;

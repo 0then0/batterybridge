@@ -65,12 +65,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     static mach_task_self_: u32;
 }
-pub struct Smc(u32);
+pub struct Smc {
+    connection: u32,
+    pub(super) charge_changed: Option<bool>,
+}
 impl Drop for Smc {
     fn drop(&mut self) {
         // SAFETY: owns one successfully opened connection.
         unsafe {
-            IOServiceClose(self.0);
+            IOServiceClose(self.connection);
         }
     }
 }
@@ -120,7 +123,10 @@ impl Smc {
             IOObjectRelease(service);
         }
         check(code)?;
-        Ok(Self(connection))
+        Ok(Self {
+            connection,
+            charge_changed: None,
+        })
     }
     fn call(&self, input: Payload) -> Result<Payload> {
         let mut output = Payload::default();
@@ -129,7 +135,7 @@ impl Smc {
         // fully initialized, non-overlapping, and valid for the supplied lengths.
         let code = unsafe {
             IOConnectCallStructMethod(
-                self.0,
+                self.connection,
                 2,
                 (&input as *const Payload).cast(),
                 size_of::<Payload>(),
@@ -173,8 +179,14 @@ impl Smc {
             .bytes[..length]
             .to_vec())
     }
-    fn write(&self, key: [u8; 4], value: &[u8]) -> Result<()> {
+    fn write(&mut self, key: [u8; 4], value: &[u8]) -> Result<()> {
+        // Observe the existing comparisons only. LED changes are independent
+        // of charge control, and a later match must not hide an earlier write.
+        let charge_control = key != *b"ACLC";
         if self.read(key, value.len())? == value {
+            if charge_control {
+                self.charge_changed.get_or_insert(false);
+            }
             return Ok(());
         }
         let info = self.info(key)?;
@@ -190,6 +202,9 @@ impl Smc {
         // transition, so a stale first readback is retried briefly.
         for attempt in 0..5 {
             if self.read(key, value.len())? == value {
+                if charge_control {
+                    self.charge_changed = Some(true);
+                }
                 return Ok(());
             }
             if attempt < 4 {
@@ -199,13 +214,13 @@ impl Smc {
         Err(Error::HardwareError("SMC write readback mismatch".into()))
     }
     /// Intel firmware-managed maximum. Never expose arbitrary key writes over IPC.
-    pub fn set_stop(&self, stop: u8) -> Result<()> {
+    pub fn set_stop(&mut self, stop: u8) -> Result<()> {
         if !(50..=100).contains(&stop) {
             return Err(Error::InvalidLimit("Intel BCLM supports 50..100%".into()));
         }
         self.write(*b"BCLM", &[stop])
     }
-    pub fn gate(&self, enabled: bool) -> Result<()> {
+    pub fn gate(&mut self, enabled: bool) -> Result<()> {
         if self.read(*b"CHTE", 4).is_ok() {
             return self.write(
                 *b"CHTE",
@@ -230,7 +245,7 @@ impl Smc {
         }
         Ok(())
     }
-    pub fn led(&self, mode: LedMode) -> Result<()> {
+    pub fn led(&mut self, mode: LedMode) -> Result<()> {
         let value = match mode {
             LedMode::System => 0,
             LedMode::Off => 1,
@@ -246,7 +261,7 @@ impl Smc {
         };
         self.write(*b"ACLC", &[value])
     }
-    pub fn discharge(&self, enabled: bool) -> Result<()> {
+    pub fn discharge(&mut self, enabled: bool) -> Result<()> {
         for (key, disabled) in [(*b"CHIE", 0x08), (*b"CH0J", 0x20), (*b"CH0I", 1)] {
             if self.read(key, 1).is_ok() {
                 return self.write(key, &[if enabled { disabled } else { 0 }]);

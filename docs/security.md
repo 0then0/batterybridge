@@ -47,6 +47,16 @@ Manual and automatic discharge have a minimum target of 20%. The explicitly requ
 
 Compatibility reports use an allowlist of device metadata and interface results. They exclude serials, usernames, network identifiers, installation IDs and raw WMI instance paths. Logs avoid raw provider payloads and identifiers. Review reports and logs before sharing, especially when adding information collected outside BatteryBridge.
 
+The macOS `sleep_history` request uses the same versioned local socket and
+permissions. It has no offline fallback and performs no hardware reads or
+writes. During sleep preparation and dark wake, the listener forwards only
+history requests to the policy thread for validation. The service keeps at
+most 20 entries in memory, shared by authorized
+local clients. Only timestamps, counts, battery and policy values, and fixed
+state and result codes are returned. Device identifiers, usernames, paths,
+free-form errors and raw hardware replies are excluded. Review timestamps
+before sharing because they can reveal usage patterns.
+
 ## Native GUI dependency boundary
 
 The source GUI uses egui/eframe with an OpenGL renderer. It does not embed a web

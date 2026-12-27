@@ -107,6 +107,41 @@ It does not clear a saved native limit, because that limit does not depend on th
 step. The error stays visible in status until a later reconciliation succeeds. Only pause
 and reset release native thresholds.
 
+## Sleep history on macOS
+
+The [CLI journal](usage.md#check-an-overnight-charge-on-macos) follows the
+service's existing power notifications and reads. It adds no polling.
+
+1. The IOKit sleep notice supplies `requested_at_ms`. `before_request` is the
+   latest available reading when the notification arrives, even if the request
+   waits in the policy queue. The service reconciles,
+   checks AC and prepares for sleep or defers preparation before acknowledging
+   the notice. Repeat requests before wake share an entry.
+2. `sleep_held` records whether the service ever deferred preparation.
+   `held_samples` counts battery readings while the assertion kept the service
+   active in dark wake. `last_before_wake` includes the latest available reading
+   during preparation or continued enforcement. If the assertion ends, the
+   service finishes preparation in the same entry. `preparation` reports
+   `prepared`, `error` (retained across repeat notices), `no_controller` or
+   `held`. A wake notice while still held has no inferred sleep gap.
+3. While awaiting wake, the wake fields carry the reason `awaiting_wake`.
+   `wake_at_ms` comes from the wake notification. A wake without an open
+   request creates no entry. The first new reading with a percentage sets
+   `after_wake`. If unavailable, the journal shows a partial reading or a
+   reason until a successful read or the next sleep request. A later reading
+   cannot fill a previous cycle.
+4. `first_reconciliation.outcome` records the first charge-control attempt
+   in the wake tick, including a due scheduled action. `applied` means a
+   change passed readback, `unchanged` means the checked controls already
+   matched, `error` indicates a failed operation, and `unverified` includes a
+   reason such as missing telemetry, controller or readback. A retry or a
+   later successful status read cannot revise this outcome.
+
+Missing values carry a `reason`, including `no_sample`, `read_failed`,
+`battery_missing`, `not_reported` or `limit_off`. The gap uses wall-clock
+time. A backwards interval reports `clock_changed`. Neither the request nor
+the time between readings proves the system entered sleep.
+
 ## What cannot be promised
 
 - **Forced termination.** After SIGKILL, a crash, power loss or a forced OS shutdown

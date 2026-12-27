@@ -106,6 +106,9 @@ impl ChargeController for Controller {
         }
         Ok(())
     }
+    fn take_charge_change(&mut self) -> Option<bool> {
+        self.smc.charge_changed.take()
+    }
     fn charging(&mut self, enabled: bool) -> Result<()> {
         if !self.caps.manual_charging.available() {
             return Ok(());

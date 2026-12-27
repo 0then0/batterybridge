@@ -28,6 +28,7 @@ struct Hw {
     led: LedMode,
     awake: bool,
     ops: Vec<String>,
+    charge_changed: Option<bool>,
     failing: Vec<&'static str>,
 }
 impl Hw {
@@ -39,8 +40,12 @@ impl Hw {
             led: LedMode::System,
             awake: false,
             ops: vec![],
+            charge_changed: None,
             failing: vec![],
         }))
+    }
+    fn checked(&mut self, changed: bool) {
+        *self.charge_changed.get_or_insert(false) |= changed;
     }
     fn refuse(&self, what: &'static str) -> Result<()> {
         if self.failing.contains(&what) {
@@ -82,15 +87,22 @@ impl ChargeController for Backend {
         }
         c
     }
+    fn take_charge_change(&mut self) -> Option<bool> {
+        self.hw.borrow_mut().charge_changed.take()
+    }
     fn apply(&mut self, _: Option<u8>, stop: Option<u8>) -> Result<()> {
         let mut hw = self.hw.borrow_mut();
         if self.native() {
             hw.refuse("threshold")?;
             hw.ops.push(format!("threshold={stop:?}"));
+            let changed = hw.threshold != stop;
+            hw.checked(changed);
             hw.threshold = stop;
         } else if stop.is_none() {
             hw.refuse("gate")?;
             hw.ops.push("gate=open".into());
+            let changed = !hw.gate_open;
+            hw.checked(changed);
             hw.gate_open = true;
         }
         Ok(())
@@ -103,6 +115,8 @@ impl ChargeController for Backend {
         hw.refuse("gate")?;
         hw.ops
             .push(format!("gate={}", if enabled { "open" } else { "closed" }));
+        let changed = hw.gate_open != enabled;
+        hw.checked(changed);
         hw.gate_open = enabled;
         Ok(())
     }
@@ -113,6 +127,8 @@ impl ChargeController for Backend {
         let mut hw = self.hw.borrow_mut();
         hw.refuse("discharge")?;
         hw.ops.push(format!("discharge={enabled}"));
+        let changed = hw.discharging != enabled;
+        hw.checked(changed);
         hw.discharging = enabled;
         Ok(())
     }
@@ -285,6 +301,7 @@ fn build(kind: Kind, path: &Path, hw: &Rc<RefCell<Hw>>, percent: &Rc<Cell<u8>>) 
         stopping: false,
         awaiting_wake: false,
         sleep_held: false,
+        history: SleepHistory::default(),
     }
 }
 use std::path::{Path, PathBuf};
@@ -1084,4 +1101,371 @@ fn a_sleep_notice_reconciles_first_so_a_just_connected_adapter_keeps_charging() 
     assert!(rig.service.holds_sleep());
     let hw = rig.hw.borrow();
     assert!(hw.awake && hw.gate_open, "{:?}", hw.ops);
+}
+
+mod sleep_history {
+    use super::*;
+    use batterybridge_core::{MissingReason::*, SleepValue::*};
+    use batterybridge_ipc as ipc;
+
+    fn history(service: &mut Service) -> Vec<SleepCycle> {
+        let Response::SleepHistory(cycles) = service.handle(Request::new(Command::SleepHistory))
+        else {
+            panic!("expected history");
+        };
+        cycles
+    }
+
+    // Exercise both JSON frames, including the actual transport size limit.
+    fn via_ipc(rig: &mut Rig) -> Vec<SleepCycle> {
+        let endpoint = rig.path.with_extension("sock");
+        #[cfg(not(windows))]
+        let address = endpoint.to_str().unwrap().to_owned();
+        #[cfg(windows)]
+        let address = endpoint
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let listener = ipc::listen(&address).unwrap();
+        let client =
+            std::thread::spawn(move || ipc::call_at(&address, Command::SleepHistory).unwrap());
+        let mut connection = listener.incoming().next().unwrap().unwrap();
+        let request = ipc::receive(&mut connection).unwrap();
+        ipc::send(&mut connection, &rig.service.handle(request)).unwrap();
+        let Response::SleepHistory(cycles) = client.join().unwrap() else {
+            panic!("history")
+        };
+        cycles
+    }
+
+    #[test]
+    fn above_limit_and_explicit_full_charge_round_trip_over_json() {
+        for command in [
+            None,
+            Some(Command::TopUp),
+            Some(Command::ChargeTo { target: 100 }),
+        ] {
+            let mut rig = Rig::new(Kind::Gate, 79);
+            rig.limit(80);
+            let mode = match command {
+                None => TemporaryOperation::None,
+                Some(Command::TopUp) => TemporaryOperation::TopUp,
+                _ => TemporaryOperation::ChargeTo { target: 100 },
+            };
+            if let Some(command) = command {
+                rig.expect_ok(command);
+            }
+            rig.service.tick();
+            rig.service.sleep_requested().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rig.percent.set(91);
+            rig.hw.borrow_mut().gate_open = true; // simulate a firmware reset
+            // IOKit cleared its flag, but wake is still in the queue.
+            rig.clear_ops();
+            rig.service.periodic_tick(false);
+            assert!(rig.hw.borrow().ops.is_empty());
+            rig.service.wake();
+            rig.clear_ops();
+            let cycles = via_ipc(&mut rig);
+            assert!(rig.hw.borrow().ops.is_empty());
+            assert_eq!(cycles.len(), 1);
+            let c = cycles[0];
+            let (Value(previous), Value(before), Value(after), Value(wake)) = (
+                c.before_request,
+                c.last_before_wake,
+                c.after_wake,
+                c.wake_at_ms,
+            ) else {
+                panic!("{c:?}")
+            };
+            assert!(previous.at_ms <= c.requested_at_ms && c.requested_at_ms <= before.at_ms);
+            assert!(before.at_ms < wake && wake <= after.at_ms);
+            assert_eq!(c.observation_gap_ms, Value(after.at_ms - before.at_ms));
+            assert_eq!(c.preparation, SleepPreparation::Prepared);
+            for (s, percent) in [(previous, 79), (before, 79), (after, 91)] {
+                assert_eq!(s.percent, Value(percent));
+                assert_eq!(s.on_ac, Value(true));
+                assert_eq!(s.state, Value(ChargeState::Charging));
+                assert_eq!(s.saved_limit, Value(80));
+                assert_eq!(s.temporary, mode);
+            }
+            assert_eq!(
+                c.first_reconciliation,
+                Value(if mode == TemporaryOperation::None {
+                    Reconciliation::Applied
+                } else {
+                    Reconciliation::Unchanged
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn queued_sleep_keeps_the_sample_from_notification_time() {
+        let mut rig = Rig::new(Kind::Gate, 74);
+        rig.limit(80);
+        rig.service.tick();
+        let observer = rig.service.sleep_observer();
+        let notice = observer.notice();
+        // An in-flight status request finishes before the event is dequeued.
+        rig.percent.set(79);
+        rig.status();
+        rig.service.on_sleep_notice(notice).unwrap();
+        let cycle = history(&mut rig.service)[0];
+        let (Value(previous), Value(last)) = (cycle.before_request, cycle.last_before_wake) else {
+            panic!("{cycle:?}")
+        };
+        assert_eq!(previous.percent, Value(74));
+        assert_eq!(last.percent, Value(79));
+    }
+
+    #[test]
+    fn repeated_notice_after_unplug_ends_dark_wake_polling() {
+        let mut rig = Rig::new(Kind::Gate, 54);
+        rig.limit(80);
+        rig.service.policy.config.care.prevent_sleep = true;
+        rig.service.sleep_requested().unwrap();
+        assert!(rig.service.holds_sleep());
+        rig.service.platform.monitor = Box::new(OnBattery(58));
+        rig.service.sleep_requested().unwrap();
+        assert!(!rig.service.holds_sleep());
+        assert!(!rig.hw.borrow().awake);
+        rig.clear_ops();
+        rig.service.periodic_tick(true);
+        assert!(rig.hw.borrow().ops.is_empty());
+        let cycles = history(&mut rig.service);
+        assert_eq!(cycles.len(), 1);
+        assert!(cycles[0].sleep_held);
+        assert_eq!(cycles[0].preparation, SleepPreparation::Prepared);
+        assert_eq!(cycles[0].held_samples, 1);
+        let Value(last) = cycles[0].last_before_wake else {
+            panic!()
+        };
+        assert_eq!(last.on_ac, Value(false));
+    }
+
+    #[test]
+    fn preparation_and_first_failure_survive_successful_retries_and_duplicate_notices() {
+        let mut rig = Rig::new(Kind::Gate, 79);
+        rig.limit(80);
+        rig.service.wake();
+        assert!(history(&mut rig.service).is_empty());
+        let observer = rig.service.sleep_observer();
+        let first = observer.notice();
+        let requested = first.at_ms;
+        rig.fail(&["gate"]);
+        assert!(rig.service.on_sleep_notice(first).is_err());
+        rig.fail(&[]);
+        let mut repeat = observer.notice();
+        repeat.at_ms = requested + 1;
+        rig.service.on_sleep_notice(repeat).unwrap();
+        let c = history(&mut rig.service)[0];
+        assert_eq!(c.requested_at_ms, requested);
+        assert_eq!(c.preparation, SleepPreparation::Error);
+        assert_eq!(
+            c.wake_at_ms,
+            Missing {
+                reason: AwaitingWake
+            }
+        );
+        assert_eq!(
+            c.first_reconciliation,
+            Missing {
+                reason: AwaitingWake
+            }
+        );
+        rig.fail(&["gate"]);
+        rig.percent.set(91);
+        rig.service.wake_at(30);
+        rig.fail(&[]);
+        rig.percent.set(85);
+        rig.service.tick();
+        rig.service.wake_at(40);
+        assert_eq!(rig.status().last_error, None);
+        let cycles = history(&mut rig.service);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].wake_at_ms, Value(30));
+        assert_eq!(cycles[0].first_reconciliation, Value(Reconciliation::Error));
+        let Value(after) = cycles[0].after_wake else {
+            panic!()
+        };
+        assert_eq!(after.percent, Value(91));
+    }
+
+    #[test]
+    fn missing_percentage_waits_for_a_fresh_sample_without_rewriting_the_first_attempt() {
+        let mut rig = Rig::new(Kind::Gate, 79);
+        rig.limit(80);
+        rig.service.tick();
+        rig.percent.set(UNREADABLE);
+        rig.service.sleep_requested().unwrap();
+        rig.service.wake();
+        let c = history(&mut rig.service)[0];
+        let (Value(before), Value(after)) = (c.last_before_wake, c.after_wake) else {
+            panic!()
+        };
+        assert_eq!(before.percent, Value(79));
+        assert_eq!(
+            after.percent,
+            Missing {
+                reason: NotReported
+            }
+        );
+        assert_eq!(after.on_ac, Value(true));
+        rig.percent.set(91);
+        rig.status();
+        rig.percent.set(90);
+        rig.service.tick();
+        let c = history(&mut rig.service)[0];
+        let Value(after) = c.after_wake else { panic!() };
+        assert_eq!(after.percent, Value(91));
+        assert_eq!(
+            c.first_reconciliation,
+            Value(Reconciliation::Unverified {
+                reason: NotReported
+            })
+        );
+
+        rig.service.sleep_requested().unwrap();
+        rig.service.platform.monitor = Box::new(NoBattery);
+        rig.service.wake();
+        rig.service.sleep_requested().unwrap();
+        rig.service.platform.monitor = Box::new(Pct(rig.percent.clone()));
+        rig.service.wake();
+        let cycles = history(&mut rig.service);
+        assert_eq!(
+            cycles[1].after_wake,
+            Missing {
+                reason: BatteryMissing
+            }
+        );
+        assert_eq!(
+            cycles[2].last_before_wake,
+            Missing {
+                reason: BatteryMissing
+            }
+        );
+        assert_eq!(
+            cycles[2].observation_gap_ms,
+            Missing {
+                reason: BatteryMissing
+            }
+        );
+    }
+
+    #[test]
+    fn held_notice_tracks_dark_wake_and_only_preparation_allows_a_gap() {
+        for reaches_limit in [false, true] {
+            let mut rig = Rig::new(Kind::Gate, 54);
+            rig.limit(80);
+            rig.service.policy.config.care.prevent_sleep = true;
+            rig.service.tick();
+            rig.service.sleep_requested().unwrap();
+            rig.percent.set(74);
+            rig.service.periodic_tick(true);
+            let c = history(&mut rig.service)[0];
+            assert!(c.sleep_held);
+            assert_eq!(c.held_samples, 1);
+            assert_eq!(c.preparation, SleepPreparation::Held);
+            assert_eq!(
+                c.after_wake,
+                Missing {
+                    reason: AwaitingWake
+                }
+            );
+            if reaches_limit {
+                rig.percent.set(80);
+                rig.service.tick();
+            }
+            rig.service.wake();
+            let cycles = history(&mut rig.service);
+            assert_eq!(cycles.len(), 1);
+            let c = cycles[0];
+            let (Value(initial), Value(last)) = (c.before_request, c.last_before_wake) else {
+                panic!()
+            };
+            assert_eq!(initial.percent, Value(54));
+            if reaches_limit {
+                assert_eq!(last.percent, Value(80));
+                assert_eq!(c.held_samples, 2);
+                assert_eq!(c.preparation, SleepPreparation::Prepared);
+                assert!(matches!(c.observation_gap_ms, Value(_)));
+            } else {
+                assert_eq!(last.percent, Value(74));
+                assert_eq!(c.observation_gap_ms, Missing { reason: SleepHeld });
+            }
+        }
+    }
+
+    #[test]
+    fn no_controller_never_claims_verified_hardware_or_reuses_a_sample() {
+        let mut rig = Rig::new(Kind::Gate, 79);
+        rig.service.controller = None;
+        rig.service.sleep_requested().unwrap();
+        rig.service.wake();
+        let c = history(&mut rig.service)[0];
+        assert_eq!(c.before_request, Missing { reason: NoSample });
+        assert_eq!(c.preparation, SleepPreparation::NoController);
+        assert_eq!(
+            c.after_wake,
+            Missing {
+                reason: NoController
+            }
+        );
+        assert_eq!(
+            c.first_reconciliation,
+            Value(Reconciliation::Unverified {
+                reason: NoController
+            })
+        );
+        rig.percent.set(93);
+        rig.status();
+        let Value(after) = history(&mut rig.service)[0].after_wake else {
+            panic!()
+        };
+        assert_eq!(after.percent, Value(93));
+    }
+
+    #[test]
+    fn a_completed_top_up_is_still_visible_at_the_instant_of_the_wake_read() {
+        let mut rig = top_up_with_automatic_discharge();
+        rig.service.sleep_requested().unwrap();
+        rig.percent.set(100);
+        rig.service.wake();
+        assert!(!rig.status().top_up_active);
+        let c = history(&mut rig.service)[0];
+        let Value(after) = c.after_wake else { panic!() };
+        assert_eq!(after.temporary, TemporaryOperation::TopUp);
+        assert_eq!(after.percent, Value(100));
+        assert_eq!(c.first_reconciliation, Value(Reconciliation::Applied));
+    }
+
+    #[test]
+    fn pending_twenty_first_request_evicts_oldest_and_restart_forgets_everything() {
+        let mut rig = Rig::new(Kind::Both, 79);
+        rig.limit(80);
+        let observer = rig.service.sleep_observer();
+        for id in 1..=21 {
+            let mut notice = observer.notice();
+            notice.at_ms = id;
+            rig.service.on_sleep_notice(notice).unwrap();
+            if id < 21 {
+                rig.service.wake();
+            }
+        }
+        let cycles = via_ipc(&mut rig);
+        assert_eq!(cycles.len(), 20);
+        assert_eq!(cycles[0].requested_at_ms, 2);
+        assert_eq!(cycles[19].requested_at_ms, 21);
+        assert_eq!(
+            cycles[19].wake_at_ms,
+            Missing {
+                reason: AwaitingWake
+            }
+        );
+        assert!(history(&mut rig.restart()).is_empty());
+    }
 }

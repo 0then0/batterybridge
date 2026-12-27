@@ -29,6 +29,13 @@ Temporary full charge is available when a compatible gate is found. Force discha
 
 On binary-gate backends, the service cancels temporary forced discharge without removing the saved limit. With a saved limit or temporary target below 100%, it requests charging inhibition before acknowledging IOKit; explicit top-up and temporary 100% targets remain allowed. That inhibition is retained on wake until the battery reaches the resume threshold. Sleep-preparation errors remain in status until a subsequent successful sleep preparation or service restart. Firmware may reset gate state during sleep or shutdown, so percentage limits cannot be guaranteed in those states. Gates and overrides are always released on orderly stop; the Intel `BCLM` value is kept at the saved limit. See [lifecycle](lifecycle.md) for what each backend retains and which properties are unverified. Abrupt process termination can leave a gate latched until the service restarts. The UI labels the saved percentage as configured, not verified enforcement, and warns when live telemetry reports charging above it outside an explicit top-up. A high percentage while discharging is not evidence of continued charging.
 
+For a read-only check, let the Mac sleep and wake normally with its existing
+settings, then run [`batterybridge sleep-history --json`](usage.md#check-an-overnight-charge-on-macos).
+The service uses the same OS percentage as `status` and the existing SMC
+comparisons for charge gates, adapter gates and BCLM. LED writes and sleep
+assertions do not count as charge-control changes. Matching readback at wake
+cannot establish what the firmware did between samples.
+
 ## Windows: Lenovo WMI
 
 Standard monitoring uses `Win32_Battery` and Win32 power status. Experimental Lenovo control requires all of the following:
